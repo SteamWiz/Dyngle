@@ -41,7 +41,9 @@ dyngle:
         - echo "Back in Dyngle"
 ```
 
-Steps given input with `->` receive only that input, and steps captured with `=>` don't read Dyngle's stdin. Neither do steps whose output is hidden, such as in an operation with `returns:` or one run through the MCP server.
+While such a command runs, Ctrl-C and Ctrl-\ are left to the command: an interactive shell carries on, and a command that exits on them makes the step fail as usual. Dyngle itself isn't interrupted, so it never leaves the command running on the terminal.
+
+Steps given input with `->` receive only that input (even when the value is empty), and steps captured with `=>` don't read Dyngle's stdin. Neither do steps whose output is hidden, such as in an operation with `returns:` or one run through the MCP server.
 
 Programs that need a real terminal, such as full-screen editors or `tmux`, aren't supported yet: the command's stdout and stderr are still pipes, not a terminal.
 

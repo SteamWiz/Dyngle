@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import os
+import signal
 import sys
 
 from wizlib.config_handler import ConfigHandler
@@ -44,6 +45,7 @@ def app_with(operations: dict):
                     "py": sys.executable,
                     "read-line": READ_LINE,
                     "report-stdin": REPORT_STDIN,
+                    "signal-parent": SIGNAL_PARENT,
                 },
                 "operations": operations,
             }
@@ -134,3 +136,86 @@ class TestStdinPassthrough(DyngleTestCase):
         self.assertEqual(code, 0)
         self.assertEqual(o.getvalue(), "a\nb\u00e9\ufffd\n")
         self.assertEqual(e.getvalue(), "err")
+
+    def test_empty_input_is_still_given_input(self):
+        # A step with -> gets exactly its value, even when that's empty,
+        # rather than Dyngle's stdin
+        a = app_with(
+            {
+                "send": {
+                    "constants": {"msg": ""},
+                    "steps": ["msg -> {{py}} -c {{report-stdin}}"],
+                }
+            }
+        )
+        with dyngle_stdin("NOT-FOR-THIS-STEP\n"), self.patchout() as o, \
+                self.patcherr() as e, self.patch_stream(""):
+            a.parse_run("run", "send")
+        self.assertIn("''", e.getvalue())
+        self.assertNotIn("NOT-FOR-THIS-STEP", e.getvalue())
+
+    def test_run_subprocess_sends_empty_input(self):
+        with dyngle_stdin("NOT-FOR-THIS-STEP\n"), self.patchout() as o, \
+                self.patcherr() as e:
+            code, output = run_subprocess(
+                [sys.executable, "-c", REPORT_STDIN], ""
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(e.getvalue(), "''")
+
+
+# Sends the given signal to its parent (Dyngle), as the terminal does to the
+# whole foreground process group on Ctrl-C or Ctrl-\, then carries on and
+# reports whether it was started with that signal ignored
+SIGNAL_PARENT = (
+    "import os, signal, sys, time; "
+    "s = getattr(signal, sys.argv[1]); "
+    "ignored = signal.getsignal(s) == signal.SIG_IGN; "
+    "signal.signal(s, signal.SIG_IGN); "
+    "os.kill(os.getppid(), s); time.sleep(0.2); "
+    "print('child ignored' if ignored else 'child default')"
+)
+
+
+class TestInteractiveSignals(DyngleTestCase):
+
+    def run_signalled(self, name):
+        before = signal.getsignal(getattr(signal, name))
+        with self.patchout() as o, self.patcherr() as e:
+            code, output = run_subprocess(
+                [sys.executable, "-c", SIGNAL_PARENT, name]
+            )
+        self.assertEqual(code, 0)
+        # Dyngle waited for the command rather than being interrupted
+        self.assertIn("child default", o.getvalue())
+        # Dyngle's own handler is back afterwards
+        self.assertEqual(signal.getsignal(getattr(signal, name)), before)
+
+    def test_ctrl_c_goes_to_the_command_not_dyngle(self):
+        self.run_signalled("SIGINT")
+
+    def test_ctrl_backslash_goes_to_the_command_not_dyngle(self):
+        self.run_signalled("SIGQUIT")
+
+    def test_ctrl_c_still_interrupts_steps_not_sharing_stdin(self):
+        with self.patchout() as o, self.patcherr() as e:
+            with self.assertRaises(KeyboardInterrupt):
+                run_subprocess(
+                    [sys.executable, "-c", SIGNAL_PARENT, "SIGINT"], ""
+                )
+
+    def test_interactive_step_survives_ctrl_c(self):
+        a = app_with(
+            {
+                "interactive": [
+                    "{{py}} -c {{signal-parent}} SIGINT",
+                    "echo after",
+                ]
+            }
+        )
+        with self.patchout() as o, self.patcherr() as e, \
+                self.patch_stream(""):
+            a.parse_run("run", "interactive")
+        out = o.getvalue()
+        self.assertIn("child default", out)
+        self.assertIn("after", out)
