@@ -1,10 +1,15 @@
+import codecs
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
 import io
+import locale
+import os
 import re
 import selectors
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -215,10 +220,12 @@ class CommandStep:
 
         rendered_command = Template(self.command_template).render_list(context)
 
+        # None means the step has no send operator (->), as opposed to one
+        # whose value happens to be empty
         payload = (
             yamlify(context.resolve(self.payload_context_path))
             if self.payload_context_path
-            else ""
+            else None
         )
 
         # If show_stdout=True and no output capture, don't set stdout
@@ -396,60 +403,119 @@ class ConditionalStep:
 
 def run_subprocess(
     command: list,
-    input: str = "",
+    input: str | None = None,
     show_stdout: bool = True,
     capture_stdout: bool = False,
 ):
+    """Run a command. input is the text for its stdin, or None when the step
+    has no send operator (->); an empty string is sent as empty input."""
     if capture_stdout:
         return _run_subprocess_to_file(command, input, show_stdout)
-    output = ""
-    proc = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stdin=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=0,
-        text=True,
-    )
+
+    # With no input given and stdout going to the user, the command shares
+    # Dyngle's own stdin, so interactive commands get what the user types.
+    # When stdout is suppressed (e.g. under the MCP server, whose protocol
+    # runs over Dyngle's stdin) the command gets a closed pipe instead.
+    inherit_stdin = show_stdout and input is None
+    with _deferred_interrupts() if inherit_stdin else nullcontext():
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stdin=None if inherit_stdin else subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        try:
+            return _relay(proc, input, show_stdout)
+        finally:
+            proc.stdout.close()
+            proc.stderr.close()
+            if proc.stdin and not proc.stdin.closed:  # pragma: nocover
+                proc.stdin.close()
+
+
+@contextmanager
+def _deferred_interrupts():
+    """While a command shares Dyngle's terminal, Ctrl-C and Ctrl-\\ are for
+    the command, not Dyngle: Dyngle keeps waiting for it to exit. (An
+    interactive shell ignores them; other commands exit and the step fails
+    as usual.) A no-op handler is used rather than SIG_IGN because exec
+    resets handled signals to their default in the child, whereas ignored
+    signals would stay ignored there."""
+    saved = {}
     try:
+        for name in ("SIGINT", "SIGQUIT"):  # No SIGQUIT on Windows
+            signum = getattr(signal, name, None)
+            if signum is None:  # pragma: nocover
+                continue
+            saved[signum] = signal.signal(signum, _ignore_signal)
+    except ValueError:  # pragma: nocover - only the main thread can do this
+        pass
+    try:
+        yield
+    finally:
+        for signum, handler in saved.items():
+            signal.signal(signum, handler)
+
+
+def _ignore_signal(signum, frame):
+    pass
+
+
+def _relay(proc, input, show_stdout):
+    """Send input (if stdin is a pipe), then relay stdout and stderr live, as
+    data arrives, so output from interactive commands appears before they
+    wait for more input."""
+    if proc.stdin:
         if input:
-            proc.stdin.write(input)
+            proc.stdin.write(input.encode("utf-8"))
         proc.stdin.close()
 
-        # Set up selector to monitor both stdout and stderr
-        sel = selectors.DefaultSelector()
-        sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
-        sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+    decoders = {
+        "stdout": _decoder("utf-8", "replace"),
+        # As a text-mode pipe did before: locale encoding, strict errors
+        "stderr": _decoder(locale.getpreferredencoding(False), "strict"),
+    }
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+    sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
 
-        # Read from both streams as data becomes available
-        while sel.get_map():
-            events = sel.select(timeout=0.1)
-            for key, _ in events:
-                char = key.fileobj.read(1)
-                if not char:  # EOF on this stream
-                    sel.unregister(key.fileobj)
-                    continue
+    while sel.get_map():
+        for key, _ in sel.select():
+            chunk = os.read(key.fd, 4096)
+            text = decoders[key.data].decode(chunk, final=not chunk)
+            if not chunk:  # EOF on this stream
+                sel.unregister(key.fileobj)
+            if key.data == "stderr":
+                stream = sys.stderr
+            elif show_stdout:
+                stream = sys.stdout
+            else:
+                continue
+            if text:
+                stream.write(text)
+                stream.flush()
 
-                if key.data == "stdout":
-                    output += char
-                elif key.data == "stderr":
-                    sys.stderr.write(char)
-                    sys.stderr.flush()
-
-        sel.close()
-        proc.wait()
-        if show_stdout:
-            print(output)
-        return proc.returncode, (output if capture_stdout else "")
-
-    finally:
-        proc.stdout.close()
-        proc.stderr.close()
-        if proc.stdin and not proc.stdin.closed:  # pragma: nocover
-            proc.stdin.close()
+    sel.close()
+    proc.wait()
+    if show_stdout:
+        # Same trailing newline as the former print(output)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    return proc.returncode, ""
 
 
-def _run_subprocess_to_file(command: list, input: str = "", show_stdout=True):
+def _decoder(encoding: str, errors: str):
+    """Incremental decoder with universal newlines, matching what a text-mode
+    pipe would give but without its read-ahead buffering."""
+    return io.IncrementalNewlineDecoder(
+        codecs.getincrementaldecoder(encoding)(errors=errors), translate=True
+    )
+
+
+def _run_subprocess_to_file(
+    command: list, input: str | None = None, show_stdout=True
+):
     """Run a command whose stdout is being captured.
 
     The child's stdout goes to a temporary file rather than a pipe. Some
