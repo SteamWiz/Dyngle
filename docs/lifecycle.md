@@ -64,7 +64,7 @@ Dyngle parses the step to identify:
 **For command steps:**
 - Dyngle runs the command using Python's `subprocess.run()`
 - If there's a send operator, the value is passed to stdin
-- stdout and stderr are captured
+- stdout and stderr are captured (with `=>`, stdout goes to a temporary file so output isn't lost when the command exits quickly)
 - The exit code is checked
 
 **For sub-operation steps:**
