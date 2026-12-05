@@ -171,6 +171,8 @@ dyngle:
 
 The captured value becomes available for subsequent steps.
 
+When stdout is captured, Dyngle sends it to a temporary file rather than a pipe, so commands that exit before their output has drained (such as Node.js-based CLIs) still deliver all of it. stderr is still shown as the command runs.
+
 ### Combining Operators
 
 You can use both operators in a single step:

@@ -1,11 +1,13 @@
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
+import io
 import re
 import selectors
 import shlex
 import subprocess
 import sys
+import tempfile
 
 from dyngle.error import DyngleError
 from dyngle.model.context import Context
@@ -398,6 +400,8 @@ def run_subprocess(
     show_stdout: bool = True,
     capture_stdout: bool = False,
 ):
+    if capture_stdout:
+        return _run_subprocess_to_file(command, input, show_stdout)
     output = ""
     proc = subprocess.Popen(
         command,
@@ -443,3 +447,48 @@ def run_subprocess(
         proc.stderr.close()
         if proc.stdin and not proc.stdin.closed:  # pragma: nocover
             proc.stdin.close()
+
+
+def _run_subprocess_to_file(command: list, input: str = "", show_stdout=True):
+    """Run a command whose stdout is being captured.
+
+    The child's stdout goes to a temporary file rather than a pipe. Some
+    programs (notably Node.js-based CLIs) write to a pipe asynchronously and
+    exit before the write completes, which truncates the output; writes to a
+    regular file complete synchronously, so the full output is kept. stderr
+    still streams live to our stderr.
+    """
+    with tempfile.TemporaryFile(mode="w+b") as out_file:
+        proc = subprocess.Popen(
+            command,
+            stdout=out_file,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            text=True,
+        )
+        try:
+            if input:
+                proc.stdin.write(input)
+            proc.stdin.close()
+
+            # Only stderr is a pipe here, so read it directly until EOF
+            while char := proc.stderr.read(1):
+                sys.stderr.write(char)
+                sys.stderr.flush()
+
+            proc.wait()
+        finally:
+            proc.stderr.close()
+            if not proc.stdin.closed:  # pragma: nocover
+                proc.stdin.close()
+
+        out_file.seek(0)
+        # Universal newlines, matching the text-mode pipe in the other path
+        reader = io.TextIOWrapper(out_file, encoding="utf-8", errors="replace")
+        output = reader.read()
+        reader.detach()
+
+    if show_stdout:
+        print(output)
+    return proc.returncode, output
