@@ -1,7 +1,9 @@
+import codecs
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
 import io
+import os
 import re
 import selectors
 import shlex
@@ -402,51 +404,69 @@ def run_subprocess(
 ):
     if capture_stdout:
         return _run_subprocess_to_file(command, input, show_stdout)
-    output = ""
+
+    # With no input to send and stdout going to the user, the command shares
+    # Dyngle's own stdin, so interactive commands get what the user types.
+    # When stdout is suppressed (e.g. under the MCP server, whose protocol
+    # runs over Dyngle's stdin) the command gets a closed pipe instead.
+    inherit_stdin = show_stdout and not input
     proc = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
-        stdin=subprocess.PIPE,
+        stdin=None if inherit_stdin else subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
-        text=True,
     )
     try:
-        if input:
-            proc.stdin.write(input)
-        proc.stdin.close()
+        if proc.stdin:
+            if input:
+                proc.stdin.write(input.encode("utf-8"))
+            proc.stdin.close()
 
-        # Set up selector to monitor both stdout and stderr
+        # Relay stdout and stderr live, as data arrives, so output from
+        # interactive commands appears before they wait for more input.
+        decoders = {"stdout": _decoder(), "stderr": _decoder()}
         sel = selectors.DefaultSelector()
         sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
         sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
 
-        # Read from both streams as data becomes available
         while sel.get_map():
-            events = sel.select(timeout=0.1)
-            for key, _ in events:
-                char = key.fileobj.read(1)
-                if not char:  # EOF on this stream
+            for key, _ in sel.select():
+                chunk = os.read(key.fd, 4096)
+                text = decoders[key.data].decode(chunk, final=not chunk)
+                if not chunk:  # EOF on this stream
                     sel.unregister(key.fileobj)
+                if key.data == "stderr":
+                    stream = sys.stderr
+                elif show_stdout:
+                    stream = sys.stdout
+                else:
                     continue
-
-                if key.data == "stdout":
-                    output += char
-                elif key.data == "stderr":
-                    sys.stderr.write(char)
-                    sys.stderr.flush()
+                if text:
+                    stream.write(text)
+                    stream.flush()
 
         sel.close()
         proc.wait()
         if show_stdout:
-            print(output)
-        return proc.returncode, (output if capture_stdout else "")
+            # Same trailing newline as the former print(output)
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        return proc.returncode, ""
 
     finally:
         proc.stdout.close()
         proc.stderr.close()
         if proc.stdin and not proc.stdin.closed:  # pragma: nocover
             proc.stdin.close()
+
+
+def _decoder():
+    """Incremental UTF-8 decoder with universal newlines, matching what a
+    text-mode pipe would give but without its read-ahead buffering."""
+    return io.IncrementalNewlineDecoder(
+        codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True
+    )
 
 
 def _run_subprocess_to_file(command: list, input: str = "", show_stdout=True):

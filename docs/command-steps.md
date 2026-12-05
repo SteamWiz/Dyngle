@@ -28,6 +28,23 @@ This means shell-specific features won't work:
 
 Use Dyngle's features for data flow, variable substitution, and composability instead of shell features.
 
+## Interactive Commands
+
+A command step with no send operator (`->`) and no receive operator (`=>`) shares Dyngle's own stdin, so a command that reads input gets what the user types. Dyngle waits for the command to exit before going on to the next step, and its output is shown as it is written.
+
+```yaml
+dyngle:
+  operations:
+    shell:
+      steps:
+        - zsh
+        - echo "Back in Dyngle"
+```
+
+Steps given input with `->` receive only that input, and steps captured with `=>` don't read Dyngle's stdin. Neither do steps whose output is hidden, such as in an operation with `returns:` or one run through the MCP server.
+
+Programs that need a real terminal, such as full-screen editors or `tmux`, aren't supported yet: the command's stdout and stderr are still pipes, not a terminal.
+
 ## Template Syntax
 
 Use double-curly-bracket syntax (`{{` and `}}`) to inject values from the operation context into commands:
