@@ -484,8 +484,11 @@ def _run_subprocess_to_file(command: list, input: str = "", show_stdout=True):
                 proc.stdin.close()
 
         out_file.seek(0)
-        # Universal newlines, matching the text-mode pipe in the other path
-        reader = io.TextIOWrapper(out_file, encoding="utf-8", errors="replace")
+        # Locale encoding and universal newlines, matching the text-mode pipe
+        # in the other path. Undecodable bytes are replaced rather than
+        # raising: the command has already finished, so failing here would
+        # throw away its whole output (and its exit status) over one byte.
+        reader = io.TextIOWrapper(out_file, errors="replace")
         output = reader.read()
         reader.detach()
 
