@@ -416,7 +416,11 @@ def run_subprocess(
     # Dyngle's own stdin, so interactive commands get what the user types.
     # When stdout is suppressed (e.g. under the MCP server, whose protocol
     # runs over Dyngle's stdin) the command gets a closed pipe instead.
+    # When Dyngle runs in a terminal, such a command is attached to it
+    # outright, so programs that need a real terminal work.
     inherit_stdin = show_stdout and input is None
+    if inherit_stdin and _attached_to_terminal():
+        return _run_subprocess_on_terminal(command)
     with _deferred_interrupts() if inherit_stdin else nullcontext():
         proc = subprocess.Popen(
             command,
@@ -432,6 +436,33 @@ def run_subprocess(
             proc.stderr.close()
             if proc.stdin and not proc.stdin.closed:  # pragma: nocover
                 proc.stdin.close()
+
+
+def _attached_to_terminal() -> bool:
+    """Whether Dyngle's own stdin and stdout are both a terminal.
+
+    The file descriptors are checked because they are what a command
+    inherits: when YAML is piped in, sys.stdin is reopened on the terminal
+    but descriptor 0 is still the pipe. sys.stdout is checked as well, so a
+    replaced stream (e.g. a StringIO in tests) or a closed one counts as not
+    a terminal."""
+    try:
+        return os.isatty(0) and os.isatty(1) and sys.stdout.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _run_subprocess_on_terminal(command: list):
+    """Run a command attached to Dyngle's terminal: it inherits stdin, stdout
+    and stderr, so programs that need a real terminal (full-screen editors,
+    tmux, prompts that turn off echo) work. Its output isn't relayed, so no
+    trailing newline is added."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with _deferred_interrupts():
+        proc = subprocess.Popen(command)
+        proc.wait()
+    return proc.returncode, ""
 
 
 @contextmanager

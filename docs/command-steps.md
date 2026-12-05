@@ -45,7 +45,22 @@ While such a command runs, Ctrl-C and Ctrl-\ are left to the command: an interac
 
 Steps given input with `->` receive only that input (even when the value is empty), and steps captured with `=>` don't read Dyngle's stdin. Neither do steps whose output is hidden, such as in an operation with `returns:` or one run through the MCP server.
 
-Programs that need a real terminal, such as full-screen editors or `tmux`, aren't supported yet: the command's stdout and stderr are still pipes, not a terminal.
+### Terminal Attachment
+
+When Dyngle itself runs in a terminal (both its stdin and its stdout are a terminal), such a step runs attached to that terminal: its stdin, stdout and stderr are the terminal itself. Programs that need a real terminal, such as full-screen editors, `tmux` or password prompts, work as they would on the command line. Dyngle waits for the command to exit, fails the step on a nonzero exit code as usual, and then goes on to the next step.
+
+```yaml
+dyngle:
+  operations:
+    session:
+      steps:
+        - tmux
+        - echo "tmux session ended"
+```
+
+Output from an attached step goes straight to the terminal, so Dyngle doesn't add a blank line after it as it does for other steps.
+
+When Dyngle's stdin or stdout isn't a terminal, for example when YAML is piped in, when output is piped to another program, or in CI, these steps share Dyngle's stdin as described above but their stdout and stderr are pipes, so programs that require a terminal won't run. Steps with `->` or `=>`, and steps whose output is hidden, are never attached to the terminal.
 
 ## Template Syntax
 
